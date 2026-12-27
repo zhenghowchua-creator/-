@@ -1,0 +1,555 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no">
+<meta name="theme-color" content="#dfe3e5">
+<title>社区都市 · 白模原型</title>
+<style>
+  :root { color-scheme: light; font-family: Inter, "Noto Sans SC", system-ui, sans-serif; }
+  * { box-sizing: border-box; }
+  html, body { width:100%; height:100%; margin:0; overflow:hidden; background:#dfe3e5; }
+  #view { display:block; width:100%; height:100%; touch-action:none; }
+  #hud { position:fixed; inset:0; pointer-events:none; color:#263238; }
+  .panel { position:absolute; top:14px; left:14px; padding:12px 14px; border:1px solid #ffffffb8;
+    border-radius:12px; background:#f8f9f2d9; backdrop-filter:blur(8px); box-shadow:0 4px 18px #26323812; }
+  .title { font-size:14px; font-weight:750; letter-spacing:.04em; }
+  .sub { margin-top:4px; font-size:11px; color:#68747a; }
+  #help { position:absolute; left:14px; bottom:14px; max-width:min(440px,calc(100vw - 28px));
+    padding:9px 12px; border-radius:10px; background:#f8f9f2d9; font-size:11px; color:#526067; }
+  #controls { position:absolute; top:14px; right:14px; display:flex; gap:8px; pointer-events:auto; }
+  button { border:1px solid #c9d0d1; border-radius:9px; padding:9px 12px; color:#344148; background:#f8f9f2ed;
+    font:600 12px system-ui; cursor:pointer; box-shadow:0 2px 8px #26323810; }
+  button:active { transform:translateY(1px); }
+  #loading { position:fixed; inset:0; display:grid; place-items:center; background:#e5e8e8; color:#48565c; z-index:5; }
+  #loading.hidden { display:none; }
+  #error { display:none; position:fixed; inset:auto 12px 12px; padding:12px; background:#fff0ee; color:#8a2920; border-radius:8px; font:12px monospace; z-index:10; }
+  @media (max-width:650px) {
+    .panel { top:10px; left:10px; padding:9px 11px; }
+    #controls { top:auto; right:10px; bottom:14px; flex-direction:column; }
+    #help { bottom:14px; left:10px; max-width:calc(100vw - 112px); font-size:10px; }
+    button { padding:10px; }
+  }
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"
+  }
+}
+</script>
+</head>
+<body>
+<div id="loading">正在构建社区都市白模场景…</div>
+<canvas id="view"></canvas>
+<div id="hud">
+  <div class="panel">
+    <div class="title">社区都市 · 白模原型</div>
+    <div class="sub">阶段 01 / 城市空间骨架 · 1 unit = 1 m</div>
+  </div>
+  <div id="controls">
+    <button id="homeBtn">重置视角</button>
+    <button id="fullscreenBtn">全屏</button>
+  </div>
+  <div id="help">鼠标 / 单指拖动：环绕观察　滚轮 / 双指缩放：调整距离<br>当前阶段：道路、街区、地块与公共空间；室内和人物控制将在后续阶段加入。</div>
+</div>
+<div id="error"></div>
+
+<script type="module">
+import * as THREE from 'three';
+
+/* =========================================================
+   CONFIG — 所有尺寸、颜色与渲染参数集中管理
+   ========================================================= */
+const Config = Object.freeze({
+  world: {
+    size: 600,
+    half: 300,
+    roadY: 0.00,
+    markingY: 0.02,
+    sidewalkY: 0.14,
+    plazaY: 0.18,
+    chunkSize: 100
+  },
+  roads: {
+    mainWidth: 12,
+    secondaryWidth: 7,
+    ringWidth: 9,
+    laneWidth: 3.2,
+    sidewalkWidth: 1.8,
+    crosswalkWidth: 3,
+    crosswalkStripe: 0.48,
+    crosswalkGap: 0.42
+  },
+  camera: {
+    startAzimuth: Math.PI * 0.25,
+    startPolar: 1.03,
+    startDistance: 440,
+    minDistance: 45,
+    maxDistance: 760,
+    minPolar: 0.12,
+    maxPolar: Math.PI * 0.48,
+    rotateSpeed: 0.006,
+    zoomSpeed: 0.0012
+  },
+  render: {
+    maxPixelRatio: 1.65,
+    shadowMapSize: 2048,
+    fogNear: 430,
+    fogFar: 1050,
+    exposure: 1.0
+  },
+  colors: {
+    background: 0xdfe3e5,
+    terrain: 0xe9ebea,
+    parcel: 0xd8dcda,
+    parcelAlt: 0xd2d7d5,
+    road: 0x737b7e,
+    roadEdge: 0x626b6e,
+    sidewalk: 0xb9c0bf,
+    marking: 0xe9e9df,
+    park: 0xcbd5c9,
+    plaza: 0xd1d3cf,
+    water: 0xb9c9cc,
+    white: 0xf2f3ef,
+    dark: 0x5f696d,
+    tree: 0x9eafa0
+  }
+});
+
+/* =========================================================
+   LAYERS — 高程与场景分组
+   ========================================================= */
+class Layers {
+  constructor(scene) {
+    this.root = new THREE.Group();
+    this.root.name = 'CityLayers';
+    scene.add(this.root);
+    this.groups = {};
+    for (const name of ['terrain', 'roads', 'markings', 'sidewalks', 'parcels', 'publicSpace', 'landmarks']) {
+      const group = new THREE.Group();
+      group.name = name;
+      this.root.add(group);
+      this.groups[name] = group;
+    }
+  }
+  add(layer, object) { this.groups[layer].add(object); return object; }
+}
+
+/* =========================================================
+   GEOMETRY FACTORY — 统一材质与几何体创建
+   ========================================================= */
+class GeometryFactory {
+  constructor() {
+    this.materials = new Map();
+  }
+  material(color, options = {}) {
+    const key = `${color}_${options.roughness ?? 1}_${options.transparent ?? false}`;
+    if (!this.materials.has(key)) {
+      this.materials.set(key, new THREE.MeshStandardMaterial({
+        color, roughness: options.roughness ?? 1,
+        metalness: 0, transparent: options.transparent ?? false,
+        opacity: options.opacity ?? 1
+      }));
+    }
+    return this.materials.get(key);
+  }
+  box(width, height, depth, color, x, y, z, layer, layers, options = {}) {
+    const geometry = new THREE.BoxGeometry(width, height, depth);
+    const mesh = new THREE.Mesh(geometry, this.material(color, options));
+    mesh.position.set(x, y, z);
+    mesh.receiveShadow = true;
+    mesh.castShadow = options.castShadow ?? false;
+    mesh.userData.staticCityGeometry = true;
+    layers.add(layer, mesh);
+    return mesh;
+  }
+  plane(width, depth, color, x, y, z, layer, layers) {
+    const geometry = new THREE.PlaneGeometry(width, depth);
+    geometry.rotateX(-Math.PI / 2);
+    const mesh = new THREE.Mesh(geometry, this.material(color));
+    mesh.position.set(x, y, z);
+    mesh.receiveShadow = true;
+    mesh.userData.staticCityGeometry = true;
+    layers.add(layer, mesh);
+    return mesh;
+  }
+}
+
+/* =========================================================
+   CHUNK — 静态街区分块容器
+   第一阶段先建立分块边界；后续建筑系统可直接挂载到对应 Chunk。
+   ========================================================= */
+class Chunk {
+  constructor(id, x, z, size, parent) {
+    this.id = id;
+    this.origin = new THREE.Vector2(x, z);
+    this.size = size;
+    this.group = new THREE.Group();
+    this.group.name = `Chunk_${id}`;
+    parent.add(this.group);
+  }
+}
+
+/* =========================================================
+   DISTRICT ASSEMBLER — 城市路网、地块与公共空间
+   ========================================================= */
+class DistrictAssembler {
+  constructor(layers, factory) {
+    this.layers = layers;
+    this.f = factory;
+    this.chunks = [];
+    this.chunkLookup = new Map();
+  }
+
+  build() {
+    this.buildTerrain();
+    this.buildRoadNetwork();
+    this.buildSidewalkNetwork();
+    this.buildParcels();
+    this.buildPublicSpaces();
+    this.buildDistrictMarkers();
+  }
+
+  buildTerrain() {
+    const { size } = Config.world;
+    this.f.plane(size, size, Config.colors.terrain, 0, -0.04, 0, 'terrain', this.layers);
+    // 地图边缘的浅色边界仅作视觉定位，不参与碰撞。
+    const edge = Config.world.half;
+    const t = 1.2;
+    const y = -0.015;
+    this.f.box(size, 0.12, t, Config.colors.parcelAlt, 0, y, -edge, 'terrain', this.layers);
+    this.f.box(size, 0.12, t, Config.colors.parcelAlt, 0, y, edge, 'terrain', this.layers);
+    this.f.box(t, 0.12, size, Config.colors.parcelAlt, -edge, y, 0, 'terrain', this.layers);
+    this.f.box(t, 0.12, size, Config.colors.parcelAlt, edge, y, 0, 'terrain', this.layers);
+  }
+
+  buildRoadNetwork() {
+    const w = Config.world;
+    const r = Config.roads;
+    // 主干道：两条十字贯穿道路，形成清晰的城市主轴。
+    this.f.plane(w.size, r.mainWidth, Config.colors.road, 0, w.roadY, 0, 'roads', this.layers);
+    this.f.plane(r.mainWidth, w.size, Config.colors.road, 0, w.roadY - 0.001, 0, 'roads', this.layers);
+
+    // 外环路四边分段，避免与主路共面重叠。
+    const ring = 238;
+    const half = w.half;
+    const segments = [
+      {x:0,z:-ring,width:w.size,height:r.ringWidth},
+      {x:0,z:ring,width:w.size,height:r.ringWidth},
+      {x:-ring,z:0,width:r.ringWidth,height:w.size},
+      {x:ring,z:0,width:r.ringWidth,height:w.size}
+    ];
+    for (const s of segments) {
+      const roadY = s.width > s.height ? w.roadY - 0.003 : w.roadY - 0.004;
+      this.f.plane(s.width, s.height, Config.colors.road, s.x, roadY, s.z, 'roads', this.layers);
+    }
+
+    // 次级道路按规则网格布置；交叉口自然连通。
+    const secondary = [-180, -120, -60, 60, 120, 180];
+    for (const p of secondary) {
+      if (Math.abs(p) < r.mainWidth * 1.5) continue;
+      this.f.plane(w.size, r.secondaryWidth, Config.colors.road, 0, w.roadY - 0.006, p, 'roads', this.layers);
+      this.f.plane(r.secondaryWidth, w.size, Config.colors.road, p, w.roadY - 0.007, 0, 'roads', this.layers);
+    }
+
+    // 车道中心虚线与道路边缘线：抬高 2 cm，避免深度冲突。
+    this.buildRoadMarkings();
+  }
+
+  buildRoadMarkings() {
+    const w = Config.world;
+    const r = Config.roads;
+    const y = w.markingY;
+    const dashLength = 4.2;
+    const dashGap = 4.0;
+    const start = -w.half + 12;
+    const end = w.half - 12;
+    for (let p = start; p < end; p += dashLength + dashGap) {
+      this.f.box(dashLength, 0.018, 0.12, Config.colors.marking, p + dashLength/2, y, 0, 'markings', this.layers);
+      this.f.box(0.12, 0.018, dashLength, Config.colors.marking, 0, y, p + dashLength/2, 'markings', this.layers);
+    }
+    // 主路边缘线
+    for (const offset of [-r.mainWidth/2 + 0.35, r.mainWidth/2 - 0.35]) {
+      this.f.box(w.size, 0.018, 0.10, Config.colors.marking, 0, y, offset, 'markings', this.layers);
+      this.f.box(0.10, 0.018, w.size, Config.colors.marking, offset, y, 0, 'markings', this.layers);
+    }
+    this.buildCrosswalks();
+  }
+
+  buildCrosswalks() {
+    const r = Config.roads;
+    const y = Config.world.markingY + 0.006;
+    const positions = [-180, -120, -60, 60, 120, 180];
+    for (const p of positions) {
+      // 在东西向道路与南北向道路交会处布置斑马线。
+      for (const sign of [-1, 1]) {
+        const offset = sign * (r.mainWidth/2 + 1.0);
+        for (let i = -3; i <= 3; i++) {
+          const lanePos = i * 0.85;
+          this.f.box(0.48, 0.018, 0.62, Config.colors.marking, p + lanePos, y, offset, 'markings', this.layers);
+          this.f.box(0.62, 0.018, 0.48, Config.colors.marking, offset, y, p + lanePos, 'markings', this.layers);
+        }
+      }
+    }
+  }
+
+  buildSidewalkNetwork() {
+    const w = Config.world;
+    const r = Config.roads;
+    // 主干道两侧人行道，沿路分成独立条带。
+    const offset = r.mainWidth/2 + r.sidewalkWidth/2;
+    for (const sign of [-1, 1]) {
+      const p = sign * offset;
+      this.f.plane(w.size, r.sidewalkWidth, Config.colors.sidewalk, 0, w.sidewalkY, p, 'sidewalks', this.layers);
+      this.f.plane(r.sidewalkWidth, w.size, Config.colors.sidewalk, p, w.sidewalkY + 0.001, 0, 'sidewalks', this.layers);
+    }
+    // 次级道路人行道：只在路网两侧生成，形成连续街道边界。
+    const secondary = [-180, -120, -60, 60, 120, 180];
+    const sw = r.sidewalkWidth;
+    for (const p of secondary) {
+      for (const sign of [-1, 1]) {
+        const off = sign * (r.secondaryWidth/2 + sw/2);
+        this.f.plane(w.size, sw, Config.colors.sidewalk, 0, w.sidewalkY, p + off, 'sidewalks', this.layers);
+        this.f.plane(sw, w.size, Config.colors.sidewalk, p + off, w.sidewalkY + 0.001, 0, 'sidewalks', this.layers);
+      }
+    }
+  }
+
+  buildParcels() {
+    const half = Config.world.half;
+    const roads = [-238, -180, -120, -60, 0, 60, 120, 180, 238];
+    let index = 0;
+    for (let ix = 0; ix < roads.length - 1; ix++) {
+      for (let iz = 0; iz < roads.length - 1; iz++) {
+        const x0 = roads[ix], x1 = roads[ix+1];
+        const z0 = roads[iz], z1 = roads[iz+1];
+        const width = x1 - x0 - Config.roads.secondaryWidth - 2.5;
+        const depth = z1 - z0 - Config.roads.secondaryWidth - 2.5;
+        if (width < 12 || depth < 12) continue;
+        const cx = (x0 + x1) / 2;
+        const cz = (z0 + z1) / 2;
+        if (Math.abs(cx) > half - 5 || Math.abs(cz) > half - 5) continue;
+
+        const chunkId = `${Math.floor((cx + half) / Config.world.chunkSize)}_${Math.floor((cz + half) / Config.world.chunkSize)}`;
+        if (!this.chunkLookup.has(chunkId)) {
+          const chunk = new Chunk(chunkId, cx, cz, Config.world.chunkSize, this.layers.groups.parcels);
+          this.chunkLookup.set(chunkId, chunk);
+          this.chunks.push(chunk);
+        }
+        const chunk = this.chunkLookup.get(chunkId);
+        const color = (index++ % 2 === 0) ? Config.colors.parcel : Config.colors.parcelAlt;
+        const pad = this.f.plane(width, depth, color, cx, 0.025, cz, 'parcels', this.layers);
+        pad.userData.parcel = { center:[cx,cz], size:[width,depth] };
+        // 地块边缘的低矮白色基准线，明确街区轮廓。
+        const edgeColor = 0xe7e9e5;
+        const line = 0.16;
+        this.f.box(width, 0.06, line, edgeColor, cx, 0.055, cz - depth/2, 'parcels', this.layers);
+        this.f.box(width, 0.06, line, edgeColor, cx, 0.055, cz + depth/2, 'parcels', this.layers);
+        this.f.box(line, 0.06, depth, edgeColor, cx - width/2, 0.055, cz, 'parcels', this.layers);
+        this.f.box(line, 0.06, depth, edgeColor, cx + width/2, 0.055, cz, 'parcels', this.layers);
+      }
+    }
+  }
+
+  buildPublicSpaces() {
+    const f = this.f;
+    const layer = 'publicSpace';
+    // 西北：校园预留地块；东北：医院；西南：公园；东南：文化与庄园区。
+    const spaces = [
+      {x:-145,z:-145,w:66,d:66,color:Config.colors.plaza},
+      {x:145,z:-145,w:66,d:66,color:Config.colors.plaza},
+      {x:-145,z:145,w:66,d:66,color:Config.colors.park},
+      {x:145,z:145,w:66,d:66,color:Config.colors.plaza},
+      {x:0,z:-145,w:42,d:48,color:Config.colors.park},
+      {x:0,z:145,w:42,d:48,color:Config.colors.park}
+    ];
+    for (const s of spaces) {
+      f.plane(s.w, s.d, s.color, s.x, Config.world.plazaY, s.z, layer, this.layers);
+    }
+    // 公园步道与水池占位：独立高程，不与草坪共面。
+    f.plane(4, 48, 0xe1e2dc, -145, Config.world.plazaY + 0.012, 145, layer, this.layers);
+    f.plane(18, 10, Config.colors.water, -145, Config.world.plazaY + 0.025, 145, layer, this.layers);
+    f.plane(4, 48, 0xe1e2dc, -125, Config.world.plazaY + 0.012, 145, layer, this.layers);
+  }
+
+  buildDistrictMarkers() {
+    // 仅为地块功能标识，不是最终建筑模型。
+    const markers = [
+      {name:'SCHOOL',x:-145,z:-145,w:48,d:48},
+      {name:'HOSPITAL',x:145,z:-145,w:48,d:48},
+      {name:'PARK',x:-145,z:145,w:48,d:48},
+      {name:'ESTATE',x:145,z:145,w:48,d:48},
+      {name:'COMMERCIAL',x:0,z:0,w:38,d:38}
+    ];
+    for (const m of markers) {
+      const base = this.f.box(m.w, 0.12, m.d, Config.colors.white, m.x, 0.25, m.z, 'landmarks', this.layers);
+      base.userData.district = m.name;
+    }
+  }
+}
+
+/* =========================================================
+   ORBIT CAMERA — 第一阶段观察相机；后续由 FPSController / FreeCam 接管。
+   ========================================================= */
+class OrbitCamera {
+  constructor(camera, canvas) {
+    this.camera = camera;
+    this.canvas = canvas;
+    this.azimuth = Config.camera.startAzimuth;
+    this.polar = Config.camera.startPolar;
+    this.distance = Config.camera.startDistance;
+    this.target = new THREE.Vector3(0, 0, 0);
+    this.pointer = null;
+    this.bind();
+    this.update();
+  }
+  bind() {
+    this.canvas.addEventListener('pointerdown', e => {
+      this.pointer = { id:e.pointerId, x:e.clientX, y:e.clientY };
+      this.canvas.setPointerCapture(e.pointerId);
+    });
+    this.canvas.addEventListener('pointermove', e => {
+      if (!this.pointer || this.pointer.id !== e.pointerId) return;
+      const dx = e.clientX - this.pointer.x;
+      const dy = e.clientY - this.pointer.y;
+      this.pointer.x = e.clientX; this.pointer.y = e.clientY;
+      this.azimuth -= dx * Config.camera.rotateSpeed;
+      this.polar = THREE.MathUtils.clamp(
+        this.polar + dy * Config.camera.rotateSpeed,
+        Config.camera.minPolar, Config.camera.maxPolar
+      );
+      this.update();
+    });
+    const release = e => { if (this.pointer?.id === e.pointerId) this.pointer = null; };
+    this.canvas.addEventListener('pointerup', release);
+    this.canvas.addEventListener('pointercancel', release);
+    this.canvas.addEventListener('wheel', e => {
+      e.preventDefault();
+      this.distance *= Math.exp(e.deltaY * Config.camera.zoomSpeed);
+      this.distance = THREE.MathUtils.clamp(this.distance, Config.camera.minDistance, Config.camera.maxDistance);
+      this.update();
+    }, {passive:false});
+  }
+  update() {
+    const sin = Math.sin(this.polar);
+    this.camera.position.set(
+      this.target.x + this.distance * sin * Math.sin(this.azimuth),
+      this.target.y + this.distance * Math.cos(this.polar),
+      this.target.z + this.distance * sin * Math.cos(this.azimuth)
+    );
+    this.camera.lookAt(this.target);
+  }
+  reset() {
+    this.azimuth = Config.camera.startAzimuth;
+    this.polar = Config.camera.startPolar;
+    this.distance = Config.camera.startDistance;
+    this.target.set(0,0,0);
+    this.update();
+  }
+}
+
+/* =========================================================
+   RENDERER — WebGL 渲染与响应式适配
+   ========================================================= */
+class CityRenderer {
+  constructor(canvas) {
+    this.renderer = new THREE.WebGLRenderer({
+      canvas, antialias:true, alpha:false, powerPreference:'high-performance'
+    });
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, Config.render.maxPixelRatio));
+    this.renderer.setSize(window.innerWidth, window.innerHeight, false);
+    this.renderer.shadowMap.enabled = true;
+    this.renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+    this.renderer.outputColorSpace = THREE.SRGBColorSpace;
+    this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
+    this.renderer.toneMappingExposure = Config.render.exposure;
+
+    this.scene = new THREE.Scene();
+    this.scene.background = new THREE.Color(Config.colors.background);
+    this.scene.fog = new THREE.Fog(Config.colors.background, Config.render.fogNear, Config.render.fogFar);
+
+    this.camera = new THREE.PerspectiveCamera(48, window.innerWidth/window.innerHeight, 0.1, 1600);
+    this.camera.position.set(300, 300, 300);
+
+    this.addLighting();
+    window.addEventListener('resize', () => this.resize());
+  }
+  addLighting() {
+    const hemi = new THREE.HemisphereLight(0xffffff, 0x929b99, 2.0);
+    this.scene.add(hemi);
+    const sun = new THREE.DirectionalLight(0xffffff, 2.2);
+    sun.position.set(-180, 260, 130);
+    sun.castShadow = true;
+    sun.shadow.mapSize.set(Config.render.shadowMapSize, Config.render.shadowMapSize);
+    sun.shadow.camera.left = -330;
+    sun.shadow.camera.right = 330;
+    sun.shadow.camera.top = 330;
+    sun.shadow.camera.bottom = -330;
+    sun.shadow.camera.near = 1;
+    sun.shadow.camera.far = 700;
+    sun.shadow.bias = -0.00012;
+    sun.shadow.normalBias = 0.025;
+    this.scene.add(sun);
+  }
+  resize() {
+    const width = window.innerWidth, height = window.innerHeight;
+    this.camera.aspect = width / height;
+    this.camera.updateProjectionMatrix();
+    this.renderer.setPixelRatio(Math.min(window.devicePixelRatio || 1, Config.render.maxPixelRatio));
+    this.renderer.setSize(width, height, false);
+  }
+  render() { this.renderer.render(this.scene, this.camera); }
+}
+
+/* =========================================================
+   APP — 初始化与主循环
+   ========================================================= */
+class CityPrototypeApp {
+  constructor() {
+    this.canvas = document.querySelector('#view');
+    this.renderEngine = new CityRenderer(this.canvas);
+    this.layers = new Layers(this.renderEngine.scene);
+    this.factory = new GeometryFactory();
+    this.districts = new DistrictAssembler(this.layers, this.factory);
+    this.districts.build();
+    this.orbit = new OrbitCamera(this.renderEngine.camera, this.canvas);
+    this.bindUI();
+    this.animate = this.animate.bind(this);
+    requestAnimationFrame(this.animate);
+    document.querySelector('#loading').classList.add('hidden');
+  }
+  bindUI() {
+    document.querySelector('#homeBtn').addEventListener('click', () => this.orbit.reset());
+    document.querySelector('#fullscreenBtn').addEventListener('click', async () => {
+      try {
+        if (!document.fullscreenElement) await document.documentElement.requestFullscreen();
+        else await document.exitFullscreen();
+      } catch (error) {
+        this.showError('当前浏览器不允许进入全屏：' + error.message);
+      }
+    });
+  }
+  showError(message) {
+    const el = document.querySelector('#error');
+    el.textContent = message;
+    el.style.display = 'block';
+  }
+  animate() {
+    this.renderEngine.render();
+    requestAnimationFrame(this.animate);
+  }
+}
+
+try {
+  new CityPrototypeApp();
+} catch (error) {
+  document.querySelector('#loading').textContent = '场景初始化失败，请检查网络或浏览器 WebGL 支持。';
+  const el = document.querySelector('#error');
+  el.style.display = 'block';
+  el.textContent = error.stack || error.message;
+  console.error(error);
+}
+</script>
+</body>
+</html>
